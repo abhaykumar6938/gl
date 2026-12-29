@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<!-- connect-src 'none': the browser itself blocks this page from sending data anywhere -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; connect-src 'none'; form-action 'none'">
+<title>GL Balance Checker</title>
+<style>
+:root{color-scheme:light dark;--bg:#f5f6f8;--card:#fff;--fg:#1c2330;--mut:#5d6778;--line:#dce0e7;--ok:#12733c;--bad:#b3261e;--warn:#8a5700;--acc:#2457b8}
+@media(prefers-color-scheme:dark){:root{--bg:#14171c;--card:#1d2128;--fg:#e6e9ee;--mut:#9ba5b4;--line:#333a45;--ok:#5fcf8d;--bad:#ff8a80;--warn:#f0b75a;--acc:#8ab0ff}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,sans-serif}
+main{max-width:1100px;margin:auto;padding:24px 16px}
+h1{font-size:22px;margin:0}
+p{margin:4px 0 16px;color:var(--mut)}
+#drop{display:block;border:2px dashed var(--line);border-radius:8px;background:var(--card);padding:28px;text-align:center;cursor:pointer}
+#drop.over,#drop:focus-within{border-color:var(--acc)}
+#file{position:absolute;opacity:0;width:1px;height:1px}
+#result{margin-top:20px}
+.box{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:16px;margin-bottom:14px}
+.verdict{font-size:20px;font-weight:700}
+.ok{color:var(--ok)}.bad{color:var(--bad)}.warn{color:var(--warn)}
+.stats{display:flex;flex-wrap:wrap;gap:8px 32px;margin-top:8px}
+.stats span{display:block;color:var(--mut);font-size:13px}
+.stats b{font-variant-numeric:tabular-nums}
+.bar{display:flex;flex-wrap:wrap;gap:10px;margin-bottom:14px}
+.bar input{flex:1;min-width:200px}
+button,input[type=search]{font:inherit;padding:8px 14px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--fg)}
+button{cursor:pointer}button.main{background:#2457b8;border-color:#2457b8;color:#fff}
+.head{display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px 20px;margin-bottom:8px}
+.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:14px;font-variant-numeric:tabular-nums}
+th,td{padding:5px 10px;border-top:1px solid var(--line);text-align:left;white-space:nowrap}
+th{color:var(--mut);font-weight:600}.n{text-align:right}
+tfoot td{font-weight:700}
+</style>
+</head>
+<body>
+<main>
+<h1>GL Balance Checker</h1>
+<p>Checks that total MDR equals total MCR, and lists every GL movement of the loans that don't balance. The file stays on your computer.</p>
+<label id="drop"><input type="file" id="file" accept=".txt,.csv,.tsv,text/plain"><b>Choose the INS_GL .txt file</b> or drop it here</label>
+<div id="result" aria-live="polite"></div>
+</main>
+<script>
+/* ---------- logic ---------- */
+const COLS = ['CID','BRCD','CC','ETC','TAMT','TCMT','TSO','MISC'];
+const DEC = 6, SCALE = 10n ** BigInt(DEC); // exact arithmetic, so no 0.1+0.2 false mismatches
+
+function toUnits(s){
+  const m = /^([+-]?)(\d*)(?:\.(\d*))?$/.exec(s.replace(/,/g,''));
+  if(!m || !(m[2] || m[3])) return null;
+  const frac = m[3] || '';
+  if(/[1-9]/.test(frac.slice(DEC))) return null;
+  const v = BigInt(m[2] || 0) * SCALE + BigInt(frac.slice(0,DEC).padEnd(DEC,'0'));
+  return m[1] === '-' ? -v : v;
+}
+function plain(u){ // 1234.50
+  const a = u < 0n ? -u : u;
+  let f = String(a % SCALE).padStart(DEC,'0').replace(/0+$/,'').padEnd(2,'0');
+  return (u < 0n ? '-' : '') + (a / SCALE) + '.' + f;
+}
+function money(u){ // 1,23,456.50
+  const [i,f] = plain(u).split('.');
+  return i.replace(/(\d)(?=(\d\d)+\d$)/g,'$1,') + '.' + f;
+}
+function analyse(text){
+  const lines = text.replace(/^\uFEFF/,'').split(/\r\n|\n|\r/);
+  const first = lines.find(l => l.trim()) || '';
+  const delim = ['|','\t',','].find(d => first.includes(d)) || '|';
+  const split = l => l.split(delim).map(c => c.trim().replace(/^"(.*)"$/,'$1').trim());
+  let idx = Object.fromEntries(COLS.map((c,i) => [c,i])), headerSeen = false;
+  const groups = new Map(), bad = [];
+  let mdr = 0n, mcr = 0n, count = 0;
+  lines.forEach((line,i) => {
+    if(!line.trim()) return;
+    const c = split(line);
+    if(!headerSeen && c.includes('ETC') && c.includes('TAMT') && c.includes('TCMT')){
+      headerSeen = true; idx = Object.fromEntries(COLS.map(k => [k,c.indexOf(k)])); return;
+    }
+    const r = {}; COLS.forEach(k => r[k] = c[idx[k]] || '');
+    const amt = toUnits(r.TAMT), etc = r.ETC.toUpperCase();
+    const why = etc !== 'MDR' && etc !== 'MCR' ? 'ETC is not MDR or MCR'
+      : amt === null ? 'TAMT is not a valid amount' : !r.TCMT ? 'TCMT is empty' : '';
+    if(why){ bad.push({line:i+1, why, text:line}); return; }
+    r.mdr = etc === 'MDR' ? amt : 0n; r.mcr = etc === 'MCR' ? amt : 0n;
+    count++; mdr += r.mdr; mcr += r.mcr;
+    let g = groups.get(r.TCMT);
+    if(!g) groups.set(r.TCMT, g = {tcmt:r.TCMT, rows:[], mdr:0n, mcr:0n});
+    g.rows.push(r); g.mdr += r.mdr; g.mcr += r.mcr;
+    r.diff = g.mdr - g.mcr; // running difference, as in the Excel sheet
+  });
+  const mismatches = [...groups.values()].filter(g => g.mdr !== g.mcr)
+    .sort((a,b) => a.tcmt < b.tcmt ? -1 : 1);
+  return {mdr, mcr, diff:mdr-mcr, count, groups:groups.size, mismatches, bad};
+}
+function toCsv(res){
+  const q = v => '"' + String(v).replace(/"/g,'""') + '"';
+  const out = [[...COLS,'mdr','mcr','diff','status'].join(',')];
+  for(const g of res.mismatches) g.rows.forEach((r,i) => out.push([
+    q('="'+r.CID.replace(/"/g,'')+'"'), // keeps Excel from showing 1.00112E+13
+    ...COLS.slice(1).map(k => q(r[k])),
+    plain(r.mdr), plain(r.mcr), plain(r.diff), i === g.rows.length-1 ? 'MISMATCH' : '-'].join(',')));
+  return '\uFEFF' + out.join('\r\n');
+}
+/* ---------- page ---------- */
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const PAGE = 100;
+
+function groupHtml(g){
+  const d = g.mdr - g.mcr;
+  return `<div class="box"><div class="head"><b>${esc(g.tcmt)}</b><b class="bad">${d > 0n ? 'MDR' : 'MCR'} is higher by ${money(d < 0n ? -d : d)}</b></div>
+<div class="scroll"><table><thead><tr><th>TSO</th><th>CID</th><th>BRCD</th><th>CC</th><th>ETC</th><th class="n">MDR</th><th class="n">MCR</th><th class="n">Running diff</th></tr></thead><tbody>${
+  g.rows.map(r => `<tr><td>${esc(r.TSO)}</td><td>${esc(r.CID)}</td><td>${esc(r.BRCD)}</td><td>${esc(r.CC)}</td><td>${esc(r.ETC)}</td><td class="n">${r.mdr ? money(r.mdr) : ''}</td><td class="n">${r.mcr ? money(r.mcr) : ''}</td><td class="n">${money(r.diff)}</td></tr>`).join('')
+}</tbody><tfoot><tr><td colspan="5">Total</td><td class="n">${money(g.mdr)}</td><td class="n">${money(g.mcr)}</td><td class="n bad">${money(d)}</td></tr></tfoot></table></div></div>`;
+}
+function show(name,res){
+  const m = res.mismatches, clean = !m.length && !res.bad.length;
+  let verdict;
+  if(!res.count) verdict = '<span class="bad">No GL movements found in this file</span>';
+  else if(res.diff !== 0n) verdict = '<span class="bad">NOT BALANCED</span>';
+  else if(m.length) verdict = '<span class="bad">Total is balanced, but some loans are not</span>';
+  else if(!clean) verdict = '<span class="warn">Balanced, but some lines could not be read</span>';
+  else verdict = '<span class="ok">BALANCED</span>';
+  $('result').innerHTML = `<div class="box"><div class="verdict">${verdict}</div><div>${esc(name)}</div><div class="stats">
+<div><span>Total MDR</span><b>${money(res.mdr)}</b></div><div><span>Total MCR</span><b>${money(res.mcr)}</b></div>
+<div><span>MDR − MCR</span><b>${money(res.diff)}</b></div><div><span>GL movements</span><b>${res.count}</b></div>
+<div><span>Loan entries (TCMT) mismatched</span><b>${m.length} of ${res.groups}</b></div></div></div>` +
+  (res.bad.length ? `<div class="box"><b class="warn">${res.bad.length} line(s) could not be read and are not in the totals</b>${
+    res.bad.slice(0,20).map(b => `<div>Line ${b.line}: ${b.why} (${esc(b.text.slice(0,150))})</div>`).join('')}${res.bad.length > 20 ? '<div>Only the first 20 are shown.</div>' : ''}</div>` : '') +
+  (m.length ? `<div class="bar"><input type="search" id="q" placeholder="Filter by loan number" aria-label="Filter by loan number"><button class="main" id="csv">Download mismatches (CSV)</button></div><div id="list"></div><button id="more">Show more</button>` : '');
+  if(!m.length) return;
+  let limit = PAGE;
+  const draw = () => {
+    const t = $('q').value.trim().toLowerCase(), hit = m.filter(g => g.tcmt.toLowerCase().includes(t));
+    $('list').innerHTML = hit.slice(0,limit).map(groupHtml).join('') || '<p>No mismatched loan matches this filter.</p>';
+    $('more').hidden = hit.length <= limit;
+  };
+  $('q').oninput = () => { limit = PAGE; draw(); };
+  $('more').onclick = () => { limit += PAGE; draw(); };
+  $('csv').onclick = () => {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([toCsv(res)],{type:'text/csv'}));
+    a.download = name.replace(/\.[^.]*$/,'') + '_MISMATCH.csv';
+    a.click(); setTimeout(() => URL.revokeObjectURL(a.href),1000);
+  };
+  draw();
+}
+async function load(f){
+  if(!f) return;
+  try{
+    const buf = await f.arrayBuffer(), b = new Uint8Array(buf);
+    const enc = b[0] === 0xFF && b[1] === 0xFE ? 'utf-16le' : b[0] === 0xFE && b[1] === 0xFF ? 'utf-16be' : 'utf-8';
+    show(f.name, analyse(new TextDecoder(enc).decode(buf)));
+  }catch(e){ $('result').innerHTML = `<div class="box bad">Could not read this file: ${esc(e.message)}</div>`; }
+}
+if(typeof document !== 'undefined'){
+  $('file').onchange = e => { load(e.target.files[0]); e.target.value = ''; };
+  addEventListener('dragover', e => { e.preventDefault(); $('drop').classList.add('over'); });
+  addEventListener('dragleave', () => $('drop').classList.remove('over'));
+  addEventListener('drop', e => { e.preventDefault(); $('drop').classList.remove('over'); load(e.dataTransfer.files[0]); });
+}
+</script>
+</body>
+</html>
